@@ -107,10 +107,24 @@ def write_order_and_outbox_atomic(
     inserting the outbox record so the transaction rolls back BOTH writes.
     Return True on commit.
     """
-    # TODO 2: Replace placeholder with atomic transaction implementation.
-    _ = (db, order, event_id, event_type, fail_after_order)
-    return False
-
+    ts_ms = int(order.get("updated_at_ms", 0)) or None
+    outbox = {
+        "id": event_id,
+        "aggregatetype": "Shipment",
+        "aggregateid": order["shipment_id"],
+        "type": event_type,
+        "payload": json.dumps(order, sort_keys=True),
+    }
+    if ts_ms is not None:
+        outbox["created_at_ms"] = ts_ms
+    # ONE transaction for both writes: they commit together or roll back together.
+    # (The engine's insert_* helpers join the open transaction instead of starting a new one.)
+    with db.transaction():
+        db.insert_shipment(order)
+        if fail_after_order:
+            raise RuntimeError("Injected failure between order write and outbox write")
+        db.insert_outbox_event(outbox)
+    return True
 
 def route_outbox_event(
     broker: LocalKafkaBroker,
@@ -125,10 +139,16 @@ def route_outbox_event(
         - Kafka message value: parsed JSON dict from outbox_record["payload"]
         - Headers: {"event_id": outbox_record["id"], "event_type": outbox_record["type"]}
     """
-    # TODO 3: Replace placeholder with broker.produce(...) call using Outbox Event Router rules.
-    _ = (outbox_record, topic_prefix)
-    return broker.produce("placeholder.topic", key="placeholder", value=None)
-
+    topic = f"{topic_prefix}.outbox.event.{outbox_record['aggregatetype']}"
+    payload = outbox_record["payload"]
+    value = json.loads(payload) if isinstance(payload, str) else payload
+    # key = aggregateid -> every event of one shipment lands in the same partition (ordering).
+    return broker.produce(
+        topic,
+        key=outbox_record["aggregateid"],
+        value=value,
+        headers={"event_id": outbox_record["id"], "event_type": outbox_record["type"]},
+    )
 
 # =============================================================================
 # MILESTONE 3 (Core · 30m — Primary Grading Proof): Crash-and-Replay Proof
