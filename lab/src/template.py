@@ -357,15 +357,38 @@ def check_schema_evolution_backward(
         - breaking_fields: List[str]
         - reasons: List[str]
     """
-    # TODO 7: Implement BACKWARD compatibility check.
-    _ = (registry, subject, candidate_schema)
-    return {
-        "compatible": False,
-        "registered_version": None,
-        "breaking_fields": [],
-        "reasons": ["Not implemented yet"],
-    }
+    latest = registry.get_latest_schema(subject)
+    if latest is None:
+        return {
+            "compatible": True,
+            "registered_version": registry.register_raw(subject, candidate_schema),
+            "breaking_fields": [],
+            "reasons": ["first schema for subject"],
+        }
 
+    old_fields = {f["name"]: f for f in latest.get("fields", [])}
+    breaking: List[str] = []
+    reasons: List[str] = []
+    for field in candidate_schema.get("fields", []):
+        name = field["name"]
+        old = old_fields.get(name)
+        if old is None:
+            # New field: a new consumer reading OLD data needs a value for it.
+            if field.get("required", False) and "default" not in field:
+                breaking.append(name)
+                reasons.append(f"new required field '{name}' has no default")
+        elif old.get("type") != field.get("type"):
+            breaking.append(name)
+            reasons.append(f"field '{name}' changed type {old.get('type')} -> {field.get('type')}")
+
+    if breaking:
+        return {"compatible": False, "registered_version": None, "breaking_fields": breaking, "reasons": reasons}
+    return {
+        "compatible": True,
+        "registered_version": registry.register_raw(subject, candidate_schema),
+        "breaking_fields": [],
+        "reasons": ["BACKWARD compatible"],
+    }
 
 def main() -> None:
     """Smoke runner so the starter executes cleanly out of the box (Gate G7)."""
