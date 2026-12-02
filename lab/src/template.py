@@ -48,23 +48,47 @@ def run_delete_visibility_drill(
         - tombstone_events: List[Dict[str, Any]]  (events with key == delete_shipment_id and value is None)
         - cdc_hop_statuses: List[str]  (ordered statuses captured in WAL for hop_shipment_id)
     """
-    # TODO 1: Implement Milestone 1 using SourceDatabase:
-    # 1. Load seed shipments from seed_path (default: RAW_DATA_DIR / "logix_shipments_seed.json")
-    # 2. Create replication slot "logix_m1_slot" at start_lsn=0
-    # 3. Insert all seed shipments
-    # 4. Update hop_shipment_id: IN_TRANSIT -> DELIVERY_FAILED -> COD_COLLECTED
-    # 5. Hard-delete delete_shipment_id
-    # 6. Compare extract_nightly_batch() vs. read_cdc_events("logix_m1_slot", include_tombstones=True)
-    _ = (seed_path, delete_shipment_id, hop_shipment_id)
-    return {
-        "batch_shipment_ids": [],
-        "batch_saw_delete": True,
-        "batch_saw_intermediate_failed": True,
-        "cdc_delete_events": [],
-        "tombstone_events": [],
-        "cdc_hop_statuses": [],
-    }
+    seed_path = seed_path or (RAW_DATA_DIR / "logix_shipments_seed.json")
+    seed = json.loads(Path(seed_path).read_text(encoding="utf-8"))
 
+    db = SourceDatabase()
+    db.create_replication_slot("logix_m1_slot", start_lsn=0)
+    for shipment in seed:
+        db.insert_shipment(shipment)
+
+    # Intermediate hops for one shipment: the nightly batch will only see the last one.
+    base_ms = max(int(s.get("updated_at_ms", 0)) for s in seed)
+    for i, status in enumerate(["IN_TRANSIT", "DELIVERY_FAILED", "COD_COLLECTED"], start=1):
+        db.update_shipment_status(hop_shipment_id, status, base_ms + i * 1000)
+    # Hard delete: the row disappears from the table, only the WAL remembers it.
+    db.hard_delete_shipment(delete_shipment_id, base_ms + 10_000)
+
+    batch = db.extract_nightly_batch(since_ts_ms=0)
+    batch_ids = [r["shipment_id"] for r in batch]
+    cdc = db.read_cdc_events("logix_m1_slot", include_tombstones=True)
+
+    # Tombstones have value=None: check that BEFORE touching value["op"].
+    tombstones = [e for e in cdc if e["key"] == delete_shipment_id and e["value"] is None]
+    data_events = [e for e in cdc if e["value"] is not None]
+    deletes = [
+        e for e in data_events
+        if e["key"] == delete_shipment_id and e["value"]["op"] == "d"
+    ]
+    hop_statuses = [
+        e["value"]["after"]["status"]
+        for e in data_events
+        if e["key"] == hop_shipment_id and e["value"]["after"] is not None
+    ]
+    return {
+        "batch_shipment_ids": batch_ids,
+        "batch_saw_delete": delete_shipment_id in batch_ids,
+        "batch_saw_intermediate_failed": any(
+            r["shipment_id"] == hop_shipment_id and r["status"] == "DELIVERY_FAILED" for r in batch
+        ),
+        "cdc_delete_events": deletes,
+        "tombstone_events": tombstones,
+        "cdc_hop_statuses": hop_statuses,
+    }
 
 # =============================================================================
 # MILESTONE 2 (Core · 20m): Transactional Outbox & Keyed Routing
